@@ -470,6 +470,10 @@ export class PaycrestProtocol extends FiatProtocol {
     private _tokensCache;
     /** @private */
     private _currenciesCache;
+    /** @private */
+    private _tokensInFlight;
+    /** @private */
+    private _currenciesInFlight;
     /**
      * Gets a quote for buying a stablecoin with fiat (on-ramp), using Paycrest's public rates.
      *
@@ -568,8 +572,8 @@ export class PaycrestProtocol extends FiatProtocol {
     private _quote;
     /**
      * Paycrest prices by token notional, so a fiat-denominated quote first
-     * estimates the token amount. The indicative market rate from
-     * `GET /v2/currencies` is used when present; otherwise a 1-token quote.
+     * estimates the token amount. Respects `token.baseCurrency` (e.g. NGN-pegged
+     * CNGN) before falling back to indicative USD market rates or a 1-token quote.
      * @private
      */
     private _estimateCryptoNotional;
@@ -582,7 +586,7 @@ export class PaycrestProtocol extends FiatProtocol {
     /** @private */
     private _fetchCurrencies;
     /** @private */
-    private _cached;
+    private _fetchCached;
 }
 import { IFiatProtocol } from '@tetherto/wdk-wallet/protocols';
 import { FiatProtocol } from '@tetherto/wdk-wallet/protocols';

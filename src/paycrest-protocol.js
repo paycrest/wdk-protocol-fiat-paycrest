@@ -23,6 +23,8 @@ import { PAYCREST_API_ORIGIN, requestPaycrest } from './http.js'
 import { toWdkStatus, getOrderDirection } from './status.js'
 import { getCountriesForCurrency } from './countries.js'
 
+const BN = BigNumber.clone({ DECIMAL_PLACES: 40, EXPONENTIAL_AT: [-40, 40] })
+
 /** @typedef {import('@tetherto/wdk-wallet').IWalletAccount} IWalletAccount */
 /** @typedef {import('@tetherto/wdk-wallet').IWalletAccountReadOnly} IWalletAccountReadOnly */
 
@@ -221,7 +223,7 @@ const PAYCREST_CACHE_TIME = 10 * 60 * 1000
  * @param {number} decimals - The base unit's decimal exponent.
  * @returns {string} The amount in major units.
  */
-const _toMajorUnits = (amount, decimals) => new BigNumber(String(amount)).shiftedBy(-decimals).toFixed()
+const _toMajorUnits = (amount, decimals) => new BN(String(amount)).shiftedBy(-decimals).toFixed()
 
 /**
  * Converts a major-unit amount to base units, rounding as requested.
@@ -307,11 +309,13 @@ class PaycrestProtocol extends FiatProtocol {
   constructor (account, config = {}) {
     super(account)
 
-    if ('apiKey' in config || 'apiSecret' in config) {
+    const cfg = config ?? {}
+
+    if ('apiKey' in cfg || 'apiSecret' in cfg) {
       throw new ValueError('PaycrestProtocol must not receive Paycrest credentials. Keep the API key and secret on your backend and use the \'checkoutUrl\' and \'getOrder\' callbacks')
     }
 
-    const { checkoutUrl, getOrder, network, baseUrl = PAYCREST_API_ORIGIN, cacheTime = PAYCREST_CACHE_TIME, fetch: fetchImpl } = config
+    const { checkoutUrl, getOrder, network, baseUrl = PAYCREST_API_ORIGIN, cacheTime = PAYCREST_CACHE_TIME, fetch: fetchImpl } = cfg
 
     /** @private */
     this._checkoutUrl = checkoutUrl
@@ -336,6 +340,12 @@ class PaycrestProtocol extends FiatProtocol {
 
     /** @private */
     this._currenciesCache = undefined
+
+    /** @private */
+    this._tokensInFlight = undefined
+
+    /** @private */
+    this._currenciesInFlight = undefined
   }
 
   /**
@@ -386,7 +396,7 @@ class PaycrestProtocol extends FiatProtocol {
 
     const amount = _validateAmount(options)
 
-    if (!config.kyc || typeof config.kyc !== 'object') {
+    if (!config.kyc || typeof config.kyc !== 'object' || Array.isArray(config.kyc)) {
       throw new ValueError('\'config.kyc\' is required: Paycrest identifies the customer paying in on every on-ramp order')
     }
 
@@ -412,7 +422,7 @@ class PaycrestProtocol extends FiatProtocol {
       currency: token.symbol,
       recipient: { address, network: token.network }
     }, {
-      providerIds: config.providerIds?.length ? config.providerIds.slice(0, 1) : undefined,
+      providerIds: Array.isArray(config.providerIds) && config.providerIds.length > 0 ? config.providerIds.slice(0, 1) : undefined,
       kyc: config.recipientKyc
     })
 
@@ -448,6 +458,7 @@ class PaycrestProtocol extends FiatProtocol {
     }
 
     const { institution, accountIdentifier, accountName, memo, metadata } = config.recipient
+    const cleanMemo = typeof memo === 'string' && memo.trim().length > 0 ? memo : undefined
 
     const source = _withOptional({
       type: 'crypto',
@@ -463,11 +474,11 @@ class PaycrestProtocol extends FiatProtocol {
         institution,
         accountIdentifier,
         accountName,
-        memo: memo ?? config.reference ?? 'Payment'
+        memo: cleanMemo ?? config.reference ?? 'Payment'
       }, { metadata })
     }, {
       country: config.country,
-      providerIds: config.providerIds?.length ? config.providerIds.slice(0, 3) : undefined,
+      providerIds: Array.isArray(config.providerIds) && config.providerIds.length > 0 ? config.providerIds.slice(0, 3) : undefined,
       kyc: config.recipientKyc
     })
 
@@ -492,7 +503,7 @@ class PaycrestProtocol extends FiatProtocol {
       throw new ValueError('A \'getOrder\' callback is required to fetch a Paycrest order')
     }
 
-    if (typeof txId !== 'string' || txId.length === 0) {
+    if (typeof txId !== 'string' || txId.trim().length === 0) {
       throw new ValueError('\'txId\' must be a non-empty string')
     }
 
@@ -528,7 +539,7 @@ class PaycrestProtocol extends FiatProtocol {
       networkCode: token.network,
       decimals: token.decimals,
       name: token.symbol,
-      metadata: token
+      metadata: { ...token }
     }))
   }
 
@@ -545,7 +556,7 @@ class PaycrestProtocol extends FiatProtocol {
       code: currency.code,
       decimals: currency.decimals,
       name: currency.name,
-      metadata: currency
+      metadata: { ...currency }
     }))
   }
 
@@ -626,14 +637,14 @@ class PaycrestProtocol extends FiatProtocol {
 
     const amount = _validateAmount(options)
 
-    const { token, currency } = await this._resolveAssets(cryptoAsset, fiatCurrency, config.network)
+    const { token, currency, currencies } = await this._resolveAssets(cryptoAsset, fiatCurrency, config.network)
 
     const notional = 'cryptoAmount' in amount
       ? _toMajorUnits(amount.cryptoAmount, token.decimals)
-      : await this._estimateCryptoNotional(side, token, currency, amount.fiatAmount, config.providerId)
+      : await this._estimateCryptoNotional(side, token, currency, amount.fiatAmount, config.providerId, currencies)
 
     const quote = await this._fetchRate(side, token, currency, notional, config.providerId)
-    const rate = new BigNumber(quote.rate)
+    const rate = new BN(quote.rate)
 
     if (!rate.isFinite() || rate.lte(0)) {
       throw new PaycrestApiError(`Paycrest returned an invalid ${side} rate for ${token.symbol}/${currency.code}`)
@@ -644,12 +655,12 @@ class PaycrestProtocol extends FiatProtocol {
 
     if ('cryptoAmount' in amount) {
       cryptoAmount = BigInt(amount.cryptoAmount)
-      const fiat = new BigNumber(notional).times(rate)
-      fiatAmount = _toBaseUnits(fiat, currency.decimals, side === 'buy' ? BigNumber.ROUND_UP : BigNumber.ROUND_DOWN)
+      const fiat = new BN(notional).times(rate)
+      fiatAmount = _toBaseUnits(fiat, currency.decimals, side === 'buy' ? BN.ROUND_UP : BN.ROUND_DOWN)
     } else {
       fiatAmount = BigInt(amount.fiatAmount)
-      const crypto = new BigNumber(_toMajorUnits(amount.fiatAmount, currency.decimals)).div(rate)
-      cryptoAmount = _toBaseUnits(crypto, token.decimals, side === 'buy' ? BigNumber.ROUND_DOWN : BigNumber.ROUND_UP)
+      const crypto = new BN(_toMajorUnits(amount.fiatAmount, currency.decimals)).div(rate)
+      cryptoAmount = _toBaseUnits(crypto, token.decimals, side === 'buy' ? BN.ROUND_DOWN : BN.ROUND_UP)
     }
 
     return {
@@ -670,27 +681,46 @@ class PaycrestProtocol extends FiatProtocol {
 
   /**
    * Paycrest prices by token notional, so a fiat-denominated quote first
-   * estimates the token amount. The indicative market rate from
-   * `GET /v2/currencies` is used when present; otherwise a 1-token quote.
+   * estimates the token amount. Respects `token.baseCurrency` (e.g. NGN-pegged
+   * CNGN) before falling back to indicative USD market rates or a 1-token quote.
    * @private
    */
-  async _estimateCryptoNotional (side, token, currency, fiatAmount, providerId) {
-    const fiat = new BigNumber(_toMajorUnits(fiatAmount, currency.decimals))
-    let estimate = new BigNumber(side === 'buy' ? currency.marketBuyRate : currency.marketSellRate)
+  async _estimateCryptoNotional (side, token, currency, fiatAmount, providerId, currencies) {
+    const fiat = new BN(_toMajorUnits(fiatAmount, currency.decimals))
+    const baseCurrency = token.baseCurrency?.toUpperCase()
+    const fiatCode = currency.code.toUpperCase()
+    let rawNotional
 
-    if (!estimate.isFinite() || estimate.lte(0)) {
+    if (baseCurrency === fiatCode) {
+      rawNotional = fiat
+    } else if (!baseCurrency || baseCurrency === 'USD') {
+      const estimate = new BN(side === 'buy' ? currency.marketBuyRate : currency.marketSellRate)
+      rawNotional = estimate.isFinite() && estimate.gt(0) ? fiat.div(estimate) : null
+    } else {
+      const baseEntry = currencies?.find((entry) => entry.code.toUpperCase() === baseCurrency)
+      const targetPerUsd = new BN(side === 'buy' ? currency.marketBuyRate : currency.marketSellRate)
+      const basePerUsd = baseEntry
+        ? new BN(side === 'buy' ? baseEntry.marketBuyRate : baseEntry.marketSellRate)
+        : new BN(NaN)
+
+      rawNotional = targetPerUsd.isFinite() && targetPerUsd.gt(0) && basePerUsd.isFinite() && basePerUsd.gt(0)
+        ? fiat.times(basePerUsd).div(targetPerUsd)
+        : null
+    }
+
+    if (!rawNotional) {
       const unitQuote = await this._fetchRate(side, token, currency, '1', providerId)
-      estimate = new BigNumber(unitQuote.rate)
+      const estimate = new BN(unitQuote.rate)
+      if (!estimate.isFinite() || estimate.lte(0)) {
+        throw new PaycrestApiError(`Paycrest returned an invalid ${side} rate for ${token.symbol}/${currency.code}`)
+      }
+      rawNotional = fiat.div(estimate)
     }
 
-    if (!estimate.isFinite() || estimate.lte(0)) {
-      throw new PaycrestApiError(`Paycrest returned an invalid ${side} rate for ${token.symbol}/${currency.code}`)
-    }
+    const notional = rawNotional.decimalPlaces(token.decimals, BN.ROUND_DOWN)
+    const smallest = new BN(1).shiftedBy(-token.decimals)
 
-    const notional = fiat.div(estimate).decimalPlaces(token.decimals, BigNumber.ROUND_DOWN)
-    const smallest = new BigNumber(1).shiftedBy(-token.decimals)
-
-    return BigNumber.max(notional, smallest).toFixed()
+    return BN.max(notional, smallest).toFixed()
   }
 
   /** @private */
@@ -726,7 +756,7 @@ class PaycrestProtocol extends FiatProtocol {
 
     const symbol = cryptoAsset.toUpperCase()
     const code = fiatCurrency.toUpperCase()
-    const wantedNetwork = (network ?? this._network)?.toLowerCase()
+    const wantedNetwork = ((typeof network === 'string' && network.trim()) || this._network)?.toLowerCase()
 
     const currency = currencies.find((entry) => entry.code.toUpperCase() === code)
     const candidates = tokens.filter((entry) => entry.symbol.toUpperCase() === symbol)
@@ -742,7 +772,7 @@ class PaycrestProtocol extends FiatProtocol {
         throw new NoSuchElementError(`'${cryptoAsset}' is not supported on network '${wantedNetwork}'`)
       }
 
-      return { token, currency }
+      return { token, currency, currencies }
     }
 
     if (candidates.length > 1) {
@@ -750,36 +780,56 @@ class PaycrestProtocol extends FiatProtocol {
       throw new ValueError(`'${cryptoAsset}' is available on several networks (${networks}). Pass 'config.network' or set a default 'network'`)
     }
 
-    return { token: candidates[0], currency }
+    return { token: candidates[0], currency, currencies }
   }
 
   /** @private */
   async _fetchTokens () {
-    this._tokensCache = await this._cached(this._tokensCache, '/v2/tokens', 'fetch Paycrest supported tokens')
-    return this._tokensCache.data
+    const now = Date.now()
+    if (this._tokensCache && now - this._tokensCache.timestamp < this._cacheThreshold) {
+      return this._tokensCache.data
+    }
+    if (!this._tokensInFlight) {
+      this._tokensInFlight = this._fetchCached('/v2/tokens', 'fetch Paycrest supported tokens')
+        .then((entry) => {
+          this._tokensCache = entry
+          return entry.data
+        })
+        .finally(() => {
+          this._tokensInFlight = undefined
+        })
+    }
+    return this._tokensInFlight
   }
 
   /** @private */
   async _fetchCurrencies () {
-    this._currenciesCache = await this._cached(this._currenciesCache, '/v2/currencies', 'fetch Paycrest supported currencies')
-    return this._currenciesCache.data
+    const now = Date.now()
+    if (this._currenciesCache && now - this._currenciesCache.timestamp < this._cacheThreshold) {
+      return this._currenciesCache.data
+    }
+    if (!this._currenciesInFlight) {
+      this._currenciesInFlight = this._fetchCached('/v2/currencies', 'fetch Paycrest supported currencies')
+        .then((entry) => {
+          this._currenciesCache = entry
+          return entry.data
+        })
+        .finally(() => {
+          this._currenciesInFlight = undefined
+        })
+    }
+    return this._currenciesInFlight
   }
 
   /** @private */
-  async _cached (cache, path, description) {
-    const now = Date.now()
-
-    if (cache && now - cache.timestamp < this._cacheThreshold) {
-      return cache
-    }
-
+  async _fetchCached (path, description) {
     const data = await requestPaycrest(this._fetchImpl, this._url(path), description)
 
     if (!Array.isArray(data)) {
       throw new PaycrestApiError(`Failed to ${description}: unexpected response shape`)
     }
 
-    return { timestamp: now, data }
+    return { timestamp: Date.now(), data }
   }
 }
 

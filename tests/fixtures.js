@@ -7,6 +7,14 @@ export const TOKENS = [
   { symbol: 'USDC', contractAddress: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', decimals: 6, baseCurrency: 'USD', network: 'base' }
 ]
 
+export const CNGN_TOKEN = {
+  symbol: 'CNGN',
+  contractAddress: '0x46C85152bFe9f96829aA94755D9f915F9B10EF5F',
+  decimals: 6,
+  baseCurrency: 'NGN',
+  network: 'base'
+}
+
 export const CURRENCIES = [
   { code: 'NGN', name: 'Nigerian Naira', shortName: 'Naira', decimals: 2, symbol: '₦', marketBuyRate: '1500', marketSellRate: '1490' },
   { code: 'KES', name: 'Kenyan Shilling', shortName: 'KES', decimals: 2, symbol: 'KSh', marketBuyRate: '130', marketSellRate: '129' },
