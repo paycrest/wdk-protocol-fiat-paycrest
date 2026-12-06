@@ -1,6 +1,7 @@
 // Live smoke test against Paycrest's public endpoints. Needs no API key and
 // creates no orders: it lists tokens and currencies, then quotes both sides
-// for USDT and USDC against NGN, KES, UGX and TZS.
+// for every discovered token on the selected network against every discovered
+// fiat currency.
 //
 //   npm run smoke            (defaults to the 'base' network)
 //   NETWORK=tron npm run smoke
@@ -27,18 +28,16 @@ const assets = await withRetry(() => paycrest.getSupportedCryptoAssets())
 const currencies = await withRetry(() => paycrest.getSupportedFiatCurrencies())
 const countries = await withRetry(() => paycrest.getSupportedCountries())
 
-console.log(`Tokens on ${network}:`, assets.filter((a) => a.networkCode === network).map((a) => `${a.code} (${a.decimals} decimals)`).join(', '))
+const networkTokens = assets.filter((a) => a.networkCode === network)
+console.log(`Tokens on ${network}:`, networkTokens.map((a) => `${a.code} (${a.decimals} decimals)`).join(', '))
 console.log('Fiat currencies:', currencies.map((c) => c.code).join(', '))
 console.log('Countries:', countries.map((c) => c.code).join(', '))
 
-for (const cryptoAsset of ['USDT', 'USDC']) {
-  const token = assets.find((a) => a.code === cryptoAsset && a.networkCode === network)
-  if (!token) {
-    console.log(`${cryptoAsset}: not listed on ${network}`)
-    continue
-  }
+for (const token of networkTokens) {
+  const cryptoAsset = token.code
 
-  for (const fiatCurrency of ['NGN', 'KES', 'UGX', 'TZS']) {
+  for (const currency of currencies) {
+    const fiatCurrency = currency.code
     const cryptoAmount = 10n * 10n ** BigInt(token.decimals)
 
     for (const side of ['sell', 'buy']) {

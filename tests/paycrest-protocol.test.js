@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, jest, test } from '@jest/globals'
+import BigNumber from 'bignumber.js'
 
 import { ValueError, NoSuchElementError } from '@tetherto/wdk-wallet'
 import { FiatProtocol } from '@tetherto/wdk-wallet/protocols'
 
-import PaycrestProtocol, { PaycrestApiError } from '../index.js'
+import PaycrestProtocol, { PaycrestApiError, getOrderDirection, toWdkStatus } from '../index.js'
 
 import {
-  CURRENCIES, FIAT_RECIPIENT, KYC, ORDER_ID, RATES, REFUND_ACCOUNT, TOKENS, WALLET_ADDRESS,
+  CNGN_TOKEN, CURRENCIES, FIAT_RECIPIENT, KYC, ORDER_ID, RATES, REFUND_ACCOUNT, TOKENS, WALLET_ADDRESS,
   createFetchMock, jsonResponse, offrampOrder, onrampOrder, success
 } from './fixtures.js'
 
@@ -610,6 +611,148 @@ describe('PaycrestProtocol', () => {
       await paycrest.getSupportedCryptoAssets()
 
       expect(fetchMock.mock.calls[0][0]).toBe('https://paycrest.internal.example/v2/tokens')
+    })
+
+    test('should deduplicate concurrent discovery fetches and isolate cached metadata', async () => {
+      const [assetsA, assetsB, fiatsA] = await Promise.all([
+        paycrest.getSupportedCryptoAssets(),
+        paycrest.getSupportedCryptoAssets(),
+        paycrest.getSupportedFiatCurrencies()
+      ])
+
+      const paths = fetchMock.mock.calls.map(([url]) => new URL(url).pathname)
+      expect(paths.filter((p) => p === '/v2/tokens')).toHaveLength(1)
+      expect(paths.filter((p) => p === '/v2/currencies')).toHaveLength(1)
+      expect(assetsA).toEqual(assetsB)
+
+      assetsA[0].metadata.symbol = 'MUTATED'
+      fiatsA[0].metadata.code = 'ZZZ'
+      const assetsAfter = await paycrest.getSupportedCryptoAssets()
+      const fiatsAfter = await paycrest.getSupportedFiatCurrencies()
+      expect(assetsAfter[0].metadata.symbol).toBe('USDT')
+      expect(fiatsAfter[0].metadata.code).toBe('NGN')
+    })
+  })
+
+  describe('non-USD stablecoins, precision, and edge-case validation', () => {
+    test('should estimate 1:1 notional for NGN-pegged CNGN quoted in NGN', async () => {
+      fetchMock = createFetchMock({
+        tokens: [...TOKENS, CNGN_TOKEN],
+        rates: {
+          buy: { rate: '1.005', providerIds: ['AbCdEfGh'], orderType: 'regular', refundTimeoutMinutes: 60 },
+          sell: { rate: '0.995', providerIds: ['QrStUvWx'], orderType: 'regular', refundTimeoutMinutes: 60 }
+        }
+      })
+      paycrest = new PaycrestProtocol(undefined, { fetch: fetchMock, network: 'base' })
+
+      const sellQuote = await paycrest.quoteSell({
+        cryptoAsset: 'CNGN',
+        fiatCurrency: 'NGN',
+        fiatAmount: 10_000_000n // 100,000 NGN -> ~100,000 CNGN notional (not 100,000 / 1490)
+      })
+      expect(rateCalls(fetchMock)[0].pathname).toBe('/v2/rates/base/CNGN/100000/NGN')
+      expect(sellQuote.cryptoAmount).toBe(100_502_512_563n)
+
+      const buyQuote = await paycrest.quoteBuy({
+        cryptoAsset: 'CNGN',
+        fiatCurrency: 'NGN',
+        fiatAmount: 10_000_000n
+      })
+      expect(rateCalls(fetchMock)[1].pathname).toBe('/v2/rates/base/CNGN/100000/NGN')
+      expect(buyQuote.cryptoAmount).toBe(99_502_487_562n)
+    })
+
+    test('should cross-rate non-USD stablecoins quoted in a third fiat currency', async () => {
+      fetchMock = createFetchMock({
+        tokens: [...TOKENS, CNGN_TOKEN],
+        rates: {
+          sell: { rate: '0.086577', providerIds: ['QrStUvWx'], orderType: 'regular', refundTimeoutMinutes: 60 }
+        }
+      })
+      paycrest = new PaycrestProtocol(undefined, { fetch: fetchMock, network: 'base' })
+
+      await paycrest.quoteSell({
+        cryptoAsset: 'CNGN',
+        fiatCurrency: 'KES',
+        fiatAmount: 1_290_000n // 12,900 KES = 100 USD -> ~149,000 CNGN
+      })
+
+      expect(rateCalls(fetchMock)[0].pathname).toBe('/v2/rates/base/CNGN/149000/KES')
+    })
+
+    test('should stay immune to external global BigNumber.config mutations and 18-decimal double rounding', async () => {
+      const prev = BigNumber.config()
+      try {
+        BigNumber.config({ DECIMAL_PLACES: 2, ROUNDING_MODE: BigNumber.ROUND_DOWN })
+        const quote = await paycrest.quoteSell({
+          cryptoAsset: 'USDT',
+          fiatCurrency: 'NGN',
+          fiatAmount: 100_000n, // 1,000.00 NGN / 1490.5 on 18-decimal BSC
+          config: { network: 'bnb-smart-chain' }
+        })
+        // 1000 / 1490.5 = 0.6709158000670915800067... -> rounded UP to 18 decimals
+        expect(quote.cryptoAmount).toBe(670_915_800_067_091_581n)
+      } finally {
+        BigNumber.config(prev)
+      }
+    })
+
+    test('should ignore non-array providerIds instead of slicing strings', async () => {
+      await paycrest.buy({
+        cryptoAsset: 'USDT',
+        fiatCurrency: 'NGN',
+        fiatAmount: 500_000n,
+        recipient: WALLET_ADDRESS,
+        config: { kyc: KYC, refundAccount: REFUND_ACCOUNT, providerIds: 'AbCdEfGh' }
+      })
+      await paycrest.sell({
+        cryptoAsset: 'USDT',
+        fiatCurrency: 'NGN',
+        cryptoAmount: 1_000_000n,
+        refundAddress: WALLET_ADDRESS,
+        config: { recipient: FIAT_RECIPIENT, providerIds: 'AbCdEfGh' }
+      })
+
+      expect(checkoutUrl.mock.calls[0][0].order.destination.providerIds).toBeUndefined()
+      expect(checkoutUrl.mock.calls[1][0].order.destination.providerIds).toBeUndefined()
+    })
+
+    test('should handle null config, reject array kyc/whitespace txId, and trim blank memo/network', async () => {
+      const nullCfg = new PaycrestProtocol(undefined, null)
+      expect(nullCfg).toBeInstanceOf(FiatProtocol)
+
+      await expect(paycrest.buy({
+        cryptoAsset: 'USDT',
+        fiatCurrency: 'NGN',
+        fiatAmount: 100n,
+        recipient: WALLET_ADDRESS,
+        config: { kyc: [], refundAccount: REFUND_ACCOUNT }
+      })).rejects.toThrow('\'config.kyc\' is required')
+
+      await expect(paycrest.getTransactionDetail('   ')).rejects.toThrow('\'txId\' must be a non-empty string')
+
+      await paycrest.sell({
+        cryptoAsset: 'USDT',
+        fiatCurrency: 'NGN',
+        cryptoAmount: 1_000_000n,
+        refundAddress: WALLET_ADDRESS,
+        config: {
+          network: '   ',
+          reference: 'inv-42',
+          recipient: { ...FIAT_RECIPIENT, memo: '   ' }
+        }
+      })
+      expect(checkoutUrl.mock.calls[0][0].order.source.network).toBe('base')
+      expect(checkoutUrl.mock.calls[0][0].order.destination.recipient.memo).toBe('inv-42')
+    })
+
+    test('should normalize order direction and status casing safely', () => {
+      expect(getOrderDirection({ destination: { type: 'crypto' } })).toBe('onramp')
+      expect(getOrderDirection({ direction: 'OnRamp' })).toBe('onramp')
+      expect(toWdkStatus(' VALIDATED ', 'offramp')).toBe('completed')
+      expect(toWdkStatus('VALIDATED', 'onramp')).toBe('in_progress')
+      expect(toWdkStatus('Settled', 'onramp')).toBe('completed')
+      expect(toWdkStatus('REFUNDED', 'offramp')).toBe('failed')
     })
   })
 })

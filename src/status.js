@@ -37,11 +37,19 @@ const ONRAMP_COMPLETED_STATUSES = new Set(['settled'])
  * @returns {PaycrestOrderDirection} The order's direction.
  */
 export function getOrderDirection (order) {
-  if (order?.direction === 'onramp' || order?.direction === 'offramp') {
-    return order.direction
+  const dir = typeof order?.direction === 'string' ? order.direction.trim().toLowerCase() : ''
+  if (dir === 'onramp' || dir === 'offramp') {
+    return dir
   }
 
-  return order?.source?.type === 'fiat' ? 'onramp' : 'offramp'
+  const sourceType = typeof order?.source?.type === 'string' ? order.source.type.trim().toLowerCase() : ''
+  if (sourceType === 'fiat') return 'onramp'
+  if (sourceType === 'crypto') return 'offramp'
+
+  const destType = typeof order?.destination?.type === 'string' ? order.destination.type.trim().toLowerCase() : ''
+  if (destType === 'crypto') return 'onramp'
+
+  return 'offramp'
 }
 
 /**
@@ -51,11 +59,13 @@ export function getOrderDirection (order) {
  * @returns {FiatTransactionStatus} The standardized status.
  */
 export function toWdkStatus (status, direction) {
-  if (FAILED_STATUSES.has(status)) {
+  const normalized = typeof status === 'string' ? status.trim().toLowerCase() : ''
+
+  if (FAILED_STATUSES.has(normalized)) {
     return 'failed'
   }
 
   const completed = direction === 'onramp' ? ONRAMP_COMPLETED_STATUSES : OFFRAMP_COMPLETED_STATUSES
 
-  return completed.has(status) ? 'completed' : 'in_progress'
+  return completed.has(normalized) ? 'completed' : 'in_progress'
 }
